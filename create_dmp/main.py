@@ -25,9 +25,35 @@ from . import utils
 base_dir = os.path.dirname(os.path.abspath(__file__))
 env_path = os.path.join(base_dir, '.env')
 
-# DSW < 4.22 compatibility fix
-# Set to 'IntegrationType' for DSW version < 4.22, IntegrationLegacyType otherwise (if the old type is still used in KM)
-dsw_integration_type = 'IntegrationLegacyType'
+# ROR API used to build the funder reply (same record the DSW ROR integration stores as 'raw')
+ror_api_url = 'https://api.ror.org/v2/organizations/'
+ror_logo_url = 'https://raw.githubusercontent.com/ror-community/ror-logos/refs/heads/main/ror-icon-rbg-24.png'
+
+
+def build_funder_reply(ror_id, fallback_name):
+    """Build the value of a DSW IntegrationReply for a funder, matching what the DSW UI stores
+    when a funder is picked via the ROR integration (IntegrationType with the ROR v2 record as 'raw').
+    Falls back to PlainType (display text only) if the ROR record cannot be fetched."""
+    try:
+        resp = requests.get(ror_api_url + ror_id.rsplit('/', 1)[-1], timeout=15)
+        resp.raise_for_status()
+        raw = resp.json()
+    except (requests.exceptions.RequestException, ValueError) as e:
+        print('WARNING: Could not fetch ROR record for ' + ror_id + ' (' + str(e) + '), using plain funder name.')
+        return dict(type='PlainType', value=fallback_name)
+
+    def first_name(name_type):
+        return next((n['value'] for n in raw.get('names', []) if name_type in n.get('types', [])), None)
+
+    text = first_name('ror_display') or fallback_name
+    alias = first_name('alias')
+    acronym = first_name('acronym')
+    if alias:
+        text += '\n/ ' + alias
+    if acronym:
+        text += '\n(' + acronym + ')'
+    text += '\n&nbsp;[![ROR](' + ror_logo_url + ')](' + raw.get('id', ror_id) + ') '
+    return dict(type='IntegrationType', value=text, raw=raw)
 
 # Load environment variables
 load_dotenv(dotenv_path=env_path)
@@ -36,6 +62,7 @@ dswuser = os.getenv("DSW_USER")
 dswpw = os.getenv("DSW_PW")
 packageid = os.getenv("PACKAGE_ID")
 templateid = os.getenv("TEMPLATE_ID")
+role_uuid = os.getenv("ROLE_UUID")
 smtp_server = os.getenv("SMTP_SERVER")
 smtp_port = os.getenv("SMTP_PORT")
 smtp_user = os.getenv("SMTP_USER")
@@ -133,7 +160,7 @@ elif funder_name == 'vr':
     gdp_base_url = 'https://api.vr.se/gdp_vr/finansieradeaktiviteter'
     gdp_api_key = os.getenv("GDP_API_KEY_VR")
     email_template = 'mail_template_vr.html'
-    funderid = 'https://ror.org/03yrm4c26'
+    funderid = 'https://ror.org/03zttf063'
     funder_suffix = 'VR'
     funder_display_name = 'Vetenskapsrådet / Swedish Research Council (VR)'
     cris_funder_id = '0d84752e-ee44-485f-b889-bcbe3cf6b095'
@@ -172,6 +199,30 @@ except requests.exceptions.HTTPError as e:
 
 headers = {'Accept': 'application/json',
            'Authorization': 'Bearer ' + dsw_token}
+
+
+def resolve_dsw_uuid(endpoint, coord_id, id_field):
+    """DSW >= 4.30 requires UUIDs for packages/templates. Accept either a UUID or an
+    'organizationId:id:version' coordinate (as in .env) and return the UUID."""
+    try:
+        return str(uuid.UUID(coord_id))
+    except ValueError:
+        pass
+    org, item_id, version = coord_id.split(':')
+    resp = requests.get(url=dswurl + endpoint, params={'q': item_id, 'size': 1000}, headers=headers)
+    resp.raise_for_status()
+    for items in resp.json().get('_embedded', {}).values():
+        for i in items:
+            if (i.get('organizationId'), i.get(id_field), i.get('version')) == (org, item_id, version):
+                return i['uuid']
+    print('\033[91m❌\033[0m ERROR: Could not find ' + coord_id + ' in DSW (' + endpoint + '), exiting!')
+    utils.pdb_stop_session(pdb_session_token)
+    sys.exit(1)
+
+
+package_uuid = resolve_dsw_uuid('/knowledge-model-packages', packageid, 'kmId')
+template_uuid = resolve_dsw_uuid('/document-templates', templateid, 'templateId')
+funder_reply = build_funder_reply(funderid, funder_display_name)
 
 lcounter = 0
 
@@ -381,7 +432,8 @@ with open(infile) as infile_txt:
         userdata = requests.get(url=dsw_getuser, headers=headers).text
         userdata = json.loads(userdata)
         if userdata['_embedded']['users']:
-            useruuid = userdata['_embedded']['users'][0]['uuid']
+            dsw_user = userdata['_embedded']['users'][0]
+            useruuid = dsw_user['uuid']
             print('User exists in DSW! id: ' + str(useruuid))
         else:
             print('User DOES NOT exist, creating NEW user!')
@@ -389,26 +441,33 @@ with open(infile) as infile_txt:
             try:
                 newuser_url = dswurl + '/users'
                 pw = ''.join(random.choice(string.ascii_letters) for i in range(44))
-                newuser_data = dict(email=primary_email, lastName=lname, firstName=fname, role='researcher', password=pw,
+                newuser_data = dict(email=primary_email, lastName=lname, firstName=fname, roleUuid=role_uuid, password=pw,
                                     affiliation='Chalmers')
                 data_newuser = requests.post(url=newuser_url, json=newuser_data, headers=headers).text
-                data_newuser = json.loads(data_newuser)
-                useruuid = data_newuser['uuid']
+                dsw_user = json.loads(data_newuser)
+                useruuid = dsw_user['uuid']
                 print('User ' + email + ' created with id: ' + useruuid + ' and pw: ' + pw)
-                # Activate new user
-                user_activate_url = dswurl + '/users/' + useruuid
-                try:
-                    activate_data = dict(email=primary_email, active=True, lastName=lname, firstName=fname, role='researcher',
-                                         affiliation='Chalmers')
-                    data_activate = requests.put(url=user_activate_url, headers=headers).text
-                    print('User: ' + useruuid + ' has been activated.')
-                except requests.exceptions.HTTPError as e:
-                    print('ERROR: Could not activate user with e-mail: ' + primary_email + '.')
-                    with open(logfile, 'a') as lf:
-                        lf.write('ERROR: Could not activate user: ' + primary_email + '.' + e.response.text)
-                    sys.exit(1)
             except requests.exceptions.HTTPError as e:
                 print('ERROR: Could not create user with e-mail: ' + primary_email + '.')
+                utils.pdb_stop_session(pdb_session_token)
+                sys.exit(1)
+
+        # Activate user if inactive (new users, or users left inactive by an earlier failed run).
+        # Admin activation = PUT /users/{uuid} with the full user record (UserChangeDTO);
+        # PUT /users/{uuid}/state is the e-mail confirmation link and needs a hash.
+        if not dsw_user.get('active'):
+            activate_data = dict(email=dsw_user['email'], firstName=dsw_user['firstName'],
+                                 lastName=dsw_user['lastName'], affiliation=dsw_user.get('affiliation'),
+                                 roleUuid=dsw_user['role']['uuid'], active=True)
+            activate_resp = requests.put(url=dswurl + '/users/' + useruuid, json=activate_data, headers=headers)
+            try:
+                activate_resp.raise_for_status()
+                print('User: ' + useruuid + ' has been activated.')
+            except requests.exceptions.HTTPError as e:
+                print('ERROR: Could not activate user with e-mail: ' + primary_email + '. HTTP '
+                      + str(activate_resp.status_code) + ': ' + activate_resp.text)
+                with open(logfile, 'a') as lf:
+                    lf.write('ERROR: Could not activate user: ' + primary_email + '. ' + activate_resp.text + '\n')
                 utils.pdb_stop_session(pdb_session_token)
                 sys.exit(1)
 
@@ -416,19 +475,21 @@ with open(infile) as infile_txt:
         print('Trying to create new DMP with title: ' + project_title)
         try:
             create_dmp_url = dswurl + '/projects'
-            create_data = dict(questionTagUuids=[config.get('Paths', 'question.tag.uuids')], packageId=packageid,
-                               templateId=templateid, visibility='PrivateQuestionnaire',
-                               sharing='RestrictedQuestionnaire', name=project_title,
-                               formatUuid='d3e98eb6-344d-481f-8e37-6a67b6cd1ad2', state='Default', isTemplate=False)
-            data_create = requests.post(url=create_dmp_url, json=create_data, headers=headers).text
-            data_create = json.loads(data_create)
+            create_data = dict(questionTagUuids=[config.get('Paths', 'question.tag.uuids')],
+                               knowledgeModelPackageUuid=package_uuid,
+                               documentTemplateUuid=template_uuid, visibility='PrivateProjectVisibility',
+                               sharing='RestrictedProjectSharing', name=project_title)
+            create_resp = requests.post(url=create_dmp_url, json=create_data, headers=headers)
+            create_resp.raise_for_status()
+            data_create = create_resp.json()
             dmpuuid = data_create['uuid']
             print('DMP created with id: ' + str(dmpuuid))
             lcounter += 1
-        except requests.exceptions.HTTPError as e:
-            print('ERROR: Could not create DMP!')
+        except (requests.exceptions.HTTPError, ValueError, KeyError) as e:
+            detail = 'HTTP ' + str(create_resp.status_code) + ' ' + create_resp.reason + ': ' + (create_resp.text or '(empty body)')
+            print('ERROR: Could not create DMP! ' + detail)
             with open(logfile, 'a') as lf:
-                lf.write('ERROR: Could not create DMP!\n')
+                lf.write('ERROR: Could not create DMP! ' + detail + '\n')
             utils.pdb_stop_session(pdb_session_token)
             sys.exit(1)
 
@@ -503,7 +564,7 @@ with open(infile) as infile_txt:
         funder_dict = dict(
             path=config.get('Paths', 'funder.path'),
             phasesAnsweredIndication=phases_answered_dict,
-            value=dict(value=dict(value=funder_display_name, id=funderid, type=dsw_integration_type), type='IntegrationReply'),
+            value=dict(value=funder_reply, type='IntegrationReply'),
             type='SetReplyEvent',
             uuid=str(uuid.uuid4()))
         project_status_dict = dict(
@@ -538,8 +599,8 @@ with open(infile) as infile_txt:
 
         # Alter ownership of dmp
         dmp_owner_data = dict(
-            sharing='RestrictedQuestionnaire', visibility='PrivateQuestionnaire',
-            permissions=[dict(memberType='UserQuestionnairePermType',
+            sharing='RestrictedProjectSharing', visibility='PrivateProjectVisibility',
+            permissions=[dict(memberType='UserProjectPermType',
                 memberUuid=useruuid, perms=['VIEW', 'COMMENT', 'EDIT', 'ADMIN'])]
         )
         
